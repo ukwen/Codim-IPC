@@ -1,0 +1,102 @@
+name: GarmentFit native performance candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/garmentfit-backend]
+    paths: ['.github/workflows/garmentfit-performance.yml']
+permissions:
+  contents: read
+jobs:
+  optimized:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        solver: [EIGEN, CHOLMOD]
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OMP_PROC_BIND: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned ABI and build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git python3-dev python3-venv zlib1g-dev libboost-all-dev libeigen3-dev freeglut3-dev libgmp3-dev libsuitesparse-dev libtbb-dev libopenblas-dev
+          python3 -m venv /tmp/cipc-venv
+          /tmp/cipc-venv/bin/python -m pip install pybind11==2.10.4
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source-commit.txt
+          dpkg-query -W > evidence/apt-packages.txt
+      - name: Configure without changing physics
+        run: |
+          set -euxo pipefail
+          sed -i 's@add_subdirectory(Externals/pybind11-master)@find_package(pybind11 CONFIG REQUIRED)@' CMakeLists.txt
+          sed -i '/GIT_REPOSITORY https:\/\/github.com\/ddemidov\/amgcl.git/a\        GIT_TAG 2744c382d6ca586d0c6bda3fa57f9031d254489a' Externals/CMakeLists.txt
+          sed -i '/GIT_REPOSITORY https:\/\/github.com\/Liby99\/Cabana/a\        GIT_TAG c33c8a00b42560129e9953eac0d0f4109624c90d' Externals/CMakeLists.txt
+          if [ "${{ matrix.solver }}" = CHOLMOD ]; then
+            # Use distribution SuiteSparse instead of downloading legacy MKL.
+            # Research-only candidate; dependency license review before distribution.
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CMakeLists.txt')
+          s=p.read_text()
+          old='  include(onetbb)\n  include(suitesparse)'
+          new='''  find_package(TBB REQUIRED)
+            find_path(CHOLMOD_INCLUDE_DIR cholmod.h PATH_SUFFIXES suitesparse REQUIRED)
+            find_library(CHOLMOD_LIBRARY cholmod REQUIRED)
+            add_library(SuiteSparse::SuiteSparse UNKNOWN IMPORTED)
+            set_target_properties(SuiteSparse::SuiteSparse PROPERTIES IMPORTED_LOCATION "${CHOLMOD_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${CHOLMOD_INCLUDE_DIR}")'''
+          assert old in s
+          p.write_text(s.replace(old,new))
+          PY
+          fi
+          git diff > evidence/build.patch
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" -DLINEAR_SOLVER=${{ matrix.solver }} -DPYTHON_EXECUTABLE=/tmp/cipc-venv/bin/python -Dpybind11_DIR=$(/tmp/cipc-venv/bin/python -m pybind11 --cmakedir) 2>&1 | tee evidence/configure.log
+      - name: Compile native candidate
+        run: |
+          set -euxo pipefail
+          cmake --build build --target JGSL --parallel 2 2>&1 | tee evidence/build.log
+          test -n "$(find build -maxdepth 1 -name 'JGSL*.so' -print -quit)"
+          ldd "$(find build -maxdepth 1 -name 'JGSL*.so' -print -quit)" | tee evidence/ldd.txt
+          PYTHONPATH="$PWD/build:$PWD/Python" /tmp/cipc-venv/bin/python -c 'import JGSL, Drivers; assert hasattr(JGSL,"FEM"); print(JGSL.__file__)'
+      - name: Native moving boundary and benchmark
+        run: |
+          set -euxo pipefail
+          /tmp/cipc-venv/bin/python garmentfit/make_smoke_job.py /tmp/smoke
+          /usr/bin/time -v -o evidence/smoke-time.txt timeout 240 /tmp/cipc-venv/bin/python garmentfit/moving_body.py /tmp/smoke --runtime "$PWD" > evidence/smoke.log 2>&1
+          cp /tmp/smoke/results/report.json evidence/smoke.json
+          /tmp/cipc-venv/bin/python -c 'import json; r=json.load(open("evidence/smoke.json")); assert r["steps"]==8 and r["nonlinear_iterations"]>0 and r["frames"][-1]["max_cloth_motion_m"]>0.001'
+          ROOT="$PWD"
+          cd Projects/FEMShell
+          /usr/bin/time -v -o "$ROOT/evidence/upstream-time.txt" timeout 900 /tmp/cipc-venv/bin/python 5_garments.py 0 2 multilayer 0.01 0.1 Kick 1 > "$ROOT/evidence/upstream.log" 2>&1
+          out=output/5_garments/0_2_multilayer_0.01_0.1_Kick_1
+          test -s "$out/shell0.obj"; test -s "$out/shell1.obj"
+          /tmp/cipc-venv/bin/python -c 'import math,sys; read=lambda p:[tuple(map(float,l.split()[1:4])) for l in open(p) if l.startswith("v ")]; a,b=map(read,sys.argv[1:]); assert len(a)==len(b)>0; assert all(math.isfinite(x) for v in b for x in v); assert any(x!=y for x,y in zip(a,b)); print(len(b))' "$out/shell0.obj" "$out/shell1.obj" > "$ROOT/evidence/upstream-validation.txt"
+      - name: Package research candidate
+        if: success()
+        run: |
+          set -euxo pipefail
+          mkdir -p candidate/build
+          cp build/JGSL*.so candidate/build/
+          cp -r Python garmentfit candidate/
+          cp LICENSE candidate/
+          cp evidence/source-commit.txt evidence/ldd.txt candidate/
+          printf '%s\n' "${{ matrix.solver }} -O2, no fast-math; research candidate; dependency licensing not yet accepted" > candidate/BUILD.txt
+          tar -czf cipc-performance-${{ matrix.solver }}.tar.gz candidate
+          sha256sum cipc-performance-${{ matrix.solver }}.tar.gz > evidence/runtime.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cipc-performance-evidence-${{ matrix.solver }}
+          path: evidence/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: cipc-performance-${{ matrix.solver }}
+          path: cipc-performance-${{ matrix.solver }}.tar.gz
+          retention-days: 14
