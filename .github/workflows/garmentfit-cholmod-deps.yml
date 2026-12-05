@@ -1,0 +1,41 @@
+name: CHOLMOD research runtime dependencies
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/garmentfit-backend]
+    paths: ['.github/workflows/garmentfit-cholmod-deps.yml']
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Collect matching system libraries and copyright notices
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsuitesparse-dev libopenblas-dev
+          mkdir -p deps/lib deps/licenses
+          for name in libcholmod.so.3 libamd.so.2 libcolamd.so.2 libsuitesparseconfig.so.5 libccolamd.so.2 libcamd.so.2 libmetis.so.5 liblapack.so.3 libblas.so.3 libopenblas.so.0 libgfortran.so.5 libquadmath.so.0; do
+            path=$(ldconfig -p | awk -v n="$name" '$1==n && !found {print $NF;found=1}')
+            test -f "$path"
+            cp -L "$path" "deps/lib/$name"
+            real=$(readlink -f "$path")
+            pkg=$(dpkg-query -S "$real" | head -n1 | sed 's/: .*//')
+            printf '%s %s %s\n' "$name" "$pkg" "$(dpkg-query -W -f='${Version}' "$pkg")" >> deps/packages.txt
+            cp -L "/usr/share/doc/${pkg%%:*}/copyright" "deps/licenses/$name.copyright"
+          done
+          LD_LIBRARY_PATH="$PWD/deps/lib" ldd deps/lib/libcholmod.so.3 > deps/ldd.txt
+          ! grep -q 'not found' deps/ldd.txt
+          (cd deps; sha256sum lib/* > SHA256SUMS)
+          tar -czf cholmod-research-deps.tar.gz deps
+          sha256sum cholmod-research-deps.tar.gz > cholmod-research-deps.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cholmod-research-deps
+          path: |
+            cholmod-research-deps.tar.gz
+            cholmod-research-deps.sha256
+          retention-days: 14
