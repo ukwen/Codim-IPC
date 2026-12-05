@@ -1,0 +1,96 @@
+name: GarmentFit C-IPC CPU proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/garmentfit-backend]
+    paths: ['.github/workflows/garmentfit-cpu.yml']
+permissions:
+  contents: read
+jobs:
+  linux-cpu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OMP_PROC_BIND: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies and hardware check
+        shell: bash
+        run: |
+          set -euxo pipefail
+          grep -m1 -w avx2 /proc/cpuinfo
+          grep -m1 -w fma /proc/cpuinfo
+          grep -m1 -w bmi2 /proc/cpuinfo
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git python3-dev python3-venv zlib1g-dev libboost-all-dev libeigen3-dev freeglut3-dev libgmp3-dev
+          python3 -m venv /tmp/cipc-venv
+          /tmp/cipc-venv/bin/python -m pip install pybind11==2.10.4
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source-commit.txt
+          g++ --version > evidence/compiler.txt
+          /tmp/cipc-venv/bin/python --version > evidence/python.txt
+          dpkg-query -W > evidence/apt-packages.txt
+      - name: Configure CPU solver
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Legacy vendored pybind11 predates the runner's Python. Use a pinned
+          # compatible build dependency; do not modify the physics implementation.
+          sed -i 's@add_subdirectory(Externals/pybind11-master)@find_package(pybind11 CONFIG REQUIRED)@' CMakeLists.txt
+          # Record and pin previously floating dependencies for this run.
+          export AMGCL_SHA=$(git ls-remote https://github.com/ddemidov/amgcl.git HEAD | cut -f1)
+          export CABANA_SHA=$(git ls-remote https://github.com/Liby99/Cabana HEAD | cut -f1)
+          test -n "$AMGCL_SHA"; test -n "$CABANA_SHA"
+          printf 'amgcl=%s\nCabana=%s\nKokkos=3.1.01\nKokkos_kernels=3.1.01\n' "$AMGCL_SHA" "$CABANA_SHA" > evidence/dependency-refs.txt
+          sed -i "/GIT_REPOSITORY https:\/\/github.com\/ddemidov\/amgcl.git/a\        GIT_TAG $AMGCL_SHA" Externals/CMakeLists.txt
+          sed -i "/GIT_REPOSITORY https:\/\/github.com\/Liby99\/Cabana/a\        GIT_TAG $CABANA_SHA" Externals/CMakeLists.txt
+          git diff > evidence/build-compatibility.patch
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DLINEAR_SOLVER=EIGEN -DPYTHON_EXECUTABLE=/tmp/cipc-venv/bin/python -Dpybind11_DIR=$(/tmp/cipc-venv/bin/python -m pybind11 --cmakedir) 2>&1 | tee evidence/configure.log
+      - name: Compile actual JGSL
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake --build build --target JGSL --parallel 2 2>&1 | tee evidence/build.log
+          find build -maxdepth 1 -name 'JGSL*.so' -print | tee evidence/module.txt
+          test -s evidence/module.txt
+          ldd "$(head -n1 evidence/module.txt)" | tee evidence/ldd.txt
+          PYTHONPATH="$PWD/build:$PWD/Python" /tmp/cipc-venv/bin/python -c 'import JGSL, Drivers; print(JGSL.__file__); assert hasattr(JGSL, "FEM"); assert hasattr(Drivers, "FEMDiscreteShellBase")' | tee evidence/import.log
+      - name: Native upstream garment solver step
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ROOT="$PWD"
+          cd Projects/FEMShell
+          timeout 900 /tmp/cipc-venv/bin/python 5_garments.py 0 2 multilayer 0.01 0.1 Kick 1 2>&1 | tee "$ROOT/evidence/garment.log"
+          out=output/5_garments/0_2_multilayer_0.01_0.1_Kick_1
+          test -s "$out/0.obj"
+          test -s "$out/1.obj"
+          grep -q 'Advance dt' "$ROOT/evidence/garment.log"
+          /tmp/cipc-venv/bin/python -c 'import math,sys; read=lambda p:[tuple(map(float,l.split()[1:4])) for l in open(p) if l.startswith("v ")]; a,b=map(read,sys.argv[1:]); assert len(a)==len(b)>0; assert all(math.isfinite(x) for v in b for x in v); assert any(x!=y for x,y in zip(a,b)); print("Native upstream garment advanced:",len(b),"vertices")' "$out/0.obj" "$out/1.obj" | tee "$ROOT/evidence/garment-verification.txt"
+          cp "$out/0.obj" "$out/1.obj" "$ROOT/evidence/"
+      - name: Candidate runtime bundle (Linux only)
+        if: success()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p candidate/build
+          cp build/JGSL*.so candidate/build/
+          cp -r Python candidate/
+          cp LICENSE candidate/
+          cp evidence/source-commit.txt evidence/dependency-refs.txt evidence/ldd.txt candidate/
+          tar -czf cipc-linux-cpu-candidate.tar.gz candidate
+          sha256sum cipc-linux-cpu-candidate.tar.gz > evidence/runtime.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cipc-cpu-build-evidence
+          path: evidence/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: cipc-linux-cpu-candidate
+          path: cipc-linux-cpu-candidate.tar.gz
+          retention-days: 14
