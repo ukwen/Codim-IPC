@@ -73,7 +73,8 @@ def run(job, runtime):
     thickness = float(spec.get("thickness", 0.0003))
     barrier = float(spec.get("barrier_distance", 0.001))
     stretch = float(spec.get("strain_limit", 1.12))
-    if not (0 < dt <= .1 and 0 < thickness < barrier <= .02 and 1 < stretch <= 1.5):
+    offset = float(spec.get("contact_offset", thickness))
+    if not (0 < dt <= .1 and 0 < thickness < barrier <= .02 and 0 <= offset < barrier and 1 < stretch <= 1.5):
         raise ValueError("Invalid physical settings")
     if any(max(distance(x,y) for x,y in zip(a,b)) > .02 for a,b in zip(targets,targets[1:])):
         raise ValueError("Body increments exceed 2 cm; subdivide the trajectory")
@@ -101,7 +102,7 @@ def run(job, runtime):
     sim.bendingStiffMult = 1
     sim.kappa_s = J.Vector2d(1000,0)
     sim.s = J.Vector2d(stretch,0)
-    sim.initialize_OIPC(barrier, thickness)
+    sim.initialize_OIPC(barrier, offset)
     frames=[]
     topology = cf + [tuple(i+len(cloth) for i in t) for t in bf]
     for n in range(count+1):
@@ -122,7 +123,7 @@ def run(job, runtime):
         frames.append({"frame":n,"body_target_error_m":body_error,"max_cloth_motion_m":max(distance(x,y) for x,y in zip(v[:len(cloth)],cloth))})
     if sim.PNIterCount <= 0:
         raise RuntimeError("No native nonlinear iterations observed")
-    report={"schema":1,"backend":"Codim-IPC/JGSL","module":str(J.__file__),"steps":count,"nonlinear_iterations":int(sim.PNIterCount),"frames":frames,"solver_completed":True,"production_accepted":False,"warning":"Independent mesh/contact/strain audit required"}
+    report={"schema":1,"backend":"Codim-IPC/JGSL","module":str(J.__file__),"steps":count,"nonlinear_iterations":int(sim.PNIterCount),"contact_offset":offset,"frames":frames,"solver_completed":True,"production_accepted":False,"warning":"Independent mesh/contact/strain audit required"}
     (out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
     return report
 
