@@ -1,0 +1,36 @@
+name: Portable Python runtime for GarmentFit
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/garmentfit-backend]
+    paths: ['.github/workflows/garmentfit-python.yml']
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Package matching ABI interpreter
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -c 'import sys; assert sys.version_info[:2]==(3,10); print(sys.version)'
+          test -n "$pythonLocation"
+          mkdir -p portable
+          cp -a "$pythonLocation" portable/python
+          tar -czf python310-linux-x64.tar.gz -C portable python
+          sha256sum python310-linux-x64.tar.gz > python310-linux-x64.sha256
+          mkdir -p /tmp/relocated-python
+          tar -xzf python310-linux-x64.tar.gz -C /tmp/relocated-python
+          PYTHONHOME=/tmp/relocated-python/python LD_LIBRARY_PATH=/tmp/relocated-python/python/lib /tmp/relocated-python/python/bin/python3.10 -c 'import sys, json, math, pathlib, ctypes; assert sys.version_info[:2]==(3,10); assert sys.prefix=="/tmp/relocated-python/python"; print(sys.version, sys.prefix)'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python310-linux-x64
+          path: |
+            python310-linux-x64.tar.gz
+            python310-linux-x64.sha256
+          retention-days: 14
