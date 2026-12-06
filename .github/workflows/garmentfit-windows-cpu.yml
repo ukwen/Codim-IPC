@@ -1,0 +1,122 @@
+name: GarmentFit Windows C-IPC CPU build
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/garmentfit-backend]
+    paths:
+      - 'CMakeLists.txt'
+      - 'Externals/CMakeLists.txt'
+      - 'build.py'
+      - 'vcpkg.json'
+      - 'garmentfit/**'
+      - '.github/workflows/garmentfit-windows-cpu.yml'
+permissions:
+  contents: read
+jobs:
+  windows-cpu:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      VCPKG_DISABLE_METRICS: '1'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: 'x64'
+      - name: Bootstrap pinned vcpkg and install native headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = Join-Path $env:RUNNER_TEMP 'vcpkg'
+          git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+          git -C $env:VCPKG_ROOT checkout b2cb0da531c2f1f740045bfe7c4dac59f0b2b69c
+          & (Join-Path $env:VCPKG_ROOT 'bootstrap-vcpkg.bat') -disableMetrics
+          & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install --triplet x64-windows
+          "VCPKG_ROOT=$env:VCPKG_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Install pinned Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pybind11==2.10.4 numpy==1.26.4
+          python --version
+          python -m pybind11 --cmakedir
+          cmake --version
+      - name: Configure and compile real JGSL Windows extension
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pybind = (python -m pybind11 --cmakedir).Trim()
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DLINEAR_SOLVER=EIGEN -DPython3_EXECUTABLE="$env:pythonLocation/python.exe" -DPYTHON_EXECUTABLE="$env:pythonLocation/python.exe" -Dpybind11_DIR="$pybind" -DGARMENTFIT_NATIVE_CPU=OFF
+          cmake --build build --config Release --target JGSL --parallel 2
+          $module = Get-ChildItem build -Recurse -Filter 'JGSL*.pyd' | Select-Object -First 1
+          if (-not $module) { throw 'JGSL.pyd was not produced' }
+          Copy-Item $module.FullName build/
+      - name: Import JGSL and execute native moving-boundary smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$PWD/build;$PWD/vcpkg_installed/x64-windows/bin;$env:PATH"
+          $env:PYTHONPATH = "$PWD/build;$PWD/Python;$PWD/garmentfit"
+          python -c "import JGSL, Drivers; assert hasattr(JGSL, 'FEM'); assert hasattr(Drivers, 'FEMDiscreteShellBase'); print(JGSL.__file__)"
+          $job = Join-Path $env:TEMP 'garmentfit-cipc-smoke'
+          python garmentfit/make_smoke_job.py $job
+          python garmentfit/moving_body.py $job --runtime $PWD
+          $report = Get-Content (Join-Path $job 'results/report.json') -Raw | ConvertFrom-Json
+          if ($report.steps -ne 8 -or -not $report.solver_completed -or $report.nonlinear_iterations -le 0) { throw 'Native C-IPC smoke acceptance failed' }
+          $report | ConvertTo-Json -Depth 8 | Out-File evidence-moving-body.json
+      - name: Execute upstream garment solver example
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location Projects/FEMShell
+          try {
+            python 5_garments.py 0 2 multilayer 0.01 0.1 Kick 1
+            $out = 'output/5_garments/0_2_multilayer_0.01_0.1_Kick_1'
+            if (-not (Test-Path "$out/shell0.obj") -or -not (Test-Path "$out/shell1.obj")) { throw 'Upstream garment solver did not write both frames' }
+          } finally { Pop-Location }
+      - name: Package Windows x64 EIGEN development runtime
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force candidate/build,candidate/Python,candidate/garmentfit,candidate/bin,candidate/python | Out-Null
+          Copy-Item build/JGSL*.pyd candidate/build/
+          Copy-Item Python/* candidate/Python/ -Recurse
+          Copy-Item garmentfit/* candidate/garmentfit/ -Recurse
+          Copy-Item LICENSE candidate/LICENSE
+          if (Test-Path 'vcpkg_installed/x64-windows/bin') {
+            Copy-Item vcpkg_installed/x64-windows/bin/*.dll candidate/build/ -ErrorAction SilentlyContinue
+          }
+          $py = $env:pythonLocation
+          foreach ($name in @('python.exe','python310.dll','python3.dll','python310.zip','DLLs','Lib','LICENSE.txt')) {
+            $source = Join-Path $py $name
+            if (Test-Path $source) { Copy-Item $source candidate/python/ -Recurse -Force }
+          }
+          @(
+            'Solver: EIGEN (no CHOLMOD/SuiteSparse runtime)',
+            'Platform: Windows x64 / MSVC 2022',
+            'Python ABI: CPython 3.10 x64',
+            'CPU target: baseline x64; AVX2 not forced',
+            'Status: development runtime only; garment production acceptance not implied'
+          ) | Set-Content candidate/BUILD.txt
+          Compress-Archive -Path candidate -DestinationPath cipc-windows-x64-eigen.zip -Force
+          Get-FileHash cipc-windows-x64-eigen.zip -Algorithm SHA256 | Format-List | Out-File cipc-windows-x64-eigen.sha256.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: garmentfit-windows-build-evidence
+          path: |
+            evidence-moving-body.json
+            build/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: cipc-windows-x64-eigen
+          path: |
+            cipc-windows-x64-eigen.zip
+            cipc-windows-x64-eigen.sha256.txt
+          retention-days: 14

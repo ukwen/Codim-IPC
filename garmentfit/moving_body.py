@@ -84,6 +84,11 @@ def run(job, runtime):
     out.mkdir(exist_ok=False)
     os.chdir(out)
     sys.path[:0] = [str(runtime/"build"), str(runtime/"Python")]
+    _dll_directory_handles = []
+    if os.name == "nt":
+        for dll_dir in (runtime/"build", runtime/"bin"):
+            if dll_dir.is_dir():
+                _dll_directory_handles.append(os.add_dll_directory(str(dll_dir)))
     # Avoid upstream's argv-based output names. The worker owns its scratch directory.
     sys.argv[:] = [str(Path(__file__).resolve())]
     import JGSL as J
